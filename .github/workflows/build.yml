@@ -14,7 +14,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
@@ -24,22 +24,35 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
+      - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y git zip unzip \
-            autoconf libtool pkg-config zlib1g-dev \
-            libncurses5-dev libncursesw5-dev cmake \
-            libffi-dev libssl-dev automake
+          sudo apt-get install -y \
+            git zip unzip \
+            autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev \
+            libncursesw5-dev cmake \
+            libffi-dev libssl-dev \
+            automake gettext
+
+      - name: Install Python dependencies
+        run: |
           python -m pip install --upgrade pip
-          pip install buildozer==1.5.0 Cython==0.29.36 "setuptools<70"
+          pip install buildozer==1.5.0
+          pip install Cython==0.29.36
+          pip install "setuptools<70"
+
+      - name: Configure Android SDK
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
 
       - name: Build Android APK
+        shell: bash
         run: |
-          set +e
+          set -o pipefail
           yes | buildozer -v android debug 2>&1 | tee build.log
-          result=${PIPESTATUS[1]}
-          exit "$result"
 
       - name: Upload build log
         if: always()

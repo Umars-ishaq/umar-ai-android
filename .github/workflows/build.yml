@@ -14,7 +14,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -36,9 +36,21 @@ jobs:
 
       - name: Build Android APK
         run: |
-          yes | buildozer -v android debug
+          set +e
+          yes | buildozer -v android debug 2>&1 | tee build.log
+          result=${PIPESTATUS[1]}
+          exit "$result"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: UMAR-AI-Build-Log
+          path: build.log
+          if-no-files-found: warn
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: UMAR-AI-APK

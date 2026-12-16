@@ -7,6 +7,9 @@ package.domain = com.umarishaq
 source.dir = .
 source.include_exts = py,png,jpg,jpeg,kv,atlas,json,ttf,otf,mp3,wav
 
+# Android launcher icon (place this PNG beside main.py)
+icon.filename = %(source.dir)s/umar_ai_app_icon.png
+
 version = 1.0.0
 
 requirements = hostpython3==3.11.5,python3==3.11.5,kivy,requests,pyjnius

@@ -21,7 +21,7 @@ APP_NAME = "UMAR AI"
 MODEL = "gemini-3.8-flash"
 CHAT_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
-    "{model}:generateContent?key={key}"
+    "{model}:generateContent?key={AQ.Ab8RN6KJXcjbjY-26-7__j86TN6uZGs8WgWI02XWovexkmoqnQ}"
 )
 
 SYSTEM_INSTRUCTION = """

@@ -16,7 +16,7 @@ from kivy.utils import get_color_from_hex
 from kivy.core.window import Window
 
 APP_NAME = "UMAR AI"
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.8-flash"
 CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
 SYSTEM_INSTRUCTION = (
     "You are UMAR AI, created by Umar Ishaq. "

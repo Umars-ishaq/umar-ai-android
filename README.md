@@ -1,58 +1,51 @@
-# UMAR AI — Android APK project
+# UMAR AI 2.0 — Gemini Live Android assistant
 
-**Created by Umar Ishaq**
+Created by Umar Ishaq · Tuxcis
 
-A minimal Kivy Android app with Gemini chat, Android speech-to-text intent,
-Android TextToSpeech, local conversation history, and an API-key settings screen.
+This project keeps the original UMAR AI creator profile and assistant personality, upgrades the Kivy interface, and adds a WebSocket backend proxy for Gemini Live.
 
-## Important before building
+## Important reality checks
 
-- This is the Android application source project, not a prebuilt APK.
-- Buildozer/Android SDK/NDK are needed to compile the APK. This project has not
-  been compiled or tested on a physical Android device in this environment.
-- The app requires internet access and a Gemini API key.
-- The API key is entered in the app's Settings and stored in the app's private
-  local data directory. Do not hardcode a personal key into a distributed APK.
-- Voice recognition depends on an installed Android speech recognition service.
-  Android may show its own permission or speech UI.
-- The Gemini model is configured as `gemini-2.5-flash` in `main.py`; change it
-  only to a model available to your API key/project.
+- This is a starter implementation and needs a real Android-device integration test. The Android `AudioRecord` / `AudioTrack` bridge can vary by device and Pyjnius/Buildozer versions.
+- Gemini Live is a paid/limited-quota cloud service depending on the current Google AI plan, model and region. No one can guarantee lifetime-free access or unlimited usage.
+- The backend must be deployed and reachable over `wss://`. A free host may sleep, impose limits or change its terms.
+- Keep `GEMINI_API_KEY` only in the backend environment variables. Never commit it or place it in the APK.
+- The default model ID is configurable. If Google changes model availability, update `GEMINI_LIVE_MODEL` to a currently enabled Live model in Google AI Studio documentation.
+- Voice is set to `Kore`; supported voice names and language behavior depend on the selected Live model.
 
-## Build on Ubuntu / Debian / WSL
+## A. Deploy backend
 
-Install Buildozer prerequisites following the official Buildozer installation
-guide, then:
+1. Create a private GitHub repository and upload this project.
+2. Create a Render web service from the repository, using the included `render.yaml` blueprint (or create a Docker web service with root directory `backend`).
+3. Add `GEMINI_API_KEY` in the service's environment settings. Do not add it to GitHub.
+4. Deploy. Open the service URL ending in `/` and check that it returns `{"service":"UMAR AI Live","status":"running"}`.
+5. Convert the service address to WebSocket form: `https://example.onrender.com` becomes `wss://example.onrender.com/ws`.
+6. Copy that WSS URL. Free instances may sleep; the first connection can take time.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip setuptools wheel
-pip install buildozer cython
-buildozer android debug
-```
+## B. Configure Android app
 
-The debug APK is normally created under `bin/`.
+1. Open `main.py`.
+2. Replace `wss://YOUR-BACKEND-DOMAIN/ws` with your deployed `wss://.../ws` URL, OR install the APK and enter it under Settings.
+3. Do not enter the Gemini key in the app. It belongs only in backend environment settings.
 
-For a release APK, configure signing and follow the Buildozer release instructions.
-Do not distribute a debug APK as a production release.
+## C. Build APK with GitHub Actions
 
-## Run on Android
+1. Push the project to your GitHub repository, preserving `.github/workflows/build.yml`.
+2. Open GitHub → Actions → Build UMAR AI APK.
+3. Run the workflow or push to `main`.
+4. Wait for the workflow to finish. Download the `UMAR-AI-APK` artifact and extract the ZIP.
+5. Install the APK on your Android phone. Allow microphone permission.
+6. Tap the microphone button to connect. Tap it again to stop.
 
-1. Install the APK.
-2. Open UMAR AI.
-3. Open Settings and paste your Gemini API key.
-4. Send a message or tap Mic.
-5. Android speech recognition fills the message field; the app submits it.
-6. The speaker reads AI responses using Android TextToSpeech.
+## D. Troubleshooting
 
-## Project files
+- `Please deploy the backend`: backend URL still contains the placeholder.
+- `Could not connect`: check backend deployment, URL, TLS/WSS and whether free hosting is asleep.
+- `Server administrator has not configured GEMINI_API_KEY`: set the secret in backend environment variables and redeploy.
+- `model not found` / `unsupported model`: choose a currently available Live model and set `GEMINI_LIVE_MODEL`.
+- No microphone: grant Android microphone permission in system App permissions.
+- No audio: verify output volume, voice availability, and device support for AudioTrack.
 
-- `main.py` — app UI, Gemini REST API, chat history, voice input/output.
-- `buildozer.spec` — Android build configuration.
+## Known limitations of this starter
 
-## Security notes
-
-The app stores chat history and the API key in its private application data.
-This is convenient for a personal prototype, but it is not a hardened secrets
-vault. Anyone with access to the unlocked device/app data may be able to recover
-the key. For a public app, use a backend service to protect the Gemini API key.
+The Android client streams PCM audio in a simple WebSocket JSON/base64 envelope. It does not yet implement advanced echo cancellation, audio focus management, robust reconnect/resume, secure user authentication, or persistent server-side conversation storage. Do not expose the backend publicly for production use without adding authentication and rate limiting.

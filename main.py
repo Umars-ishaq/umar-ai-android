@@ -1,28 +1,26 @@
+import base64
 import json
 import threading
+import time
 from pathlib import Path
 
-import requests
+import websocket
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.metrics import dp
+from kivy.core.window import Window
+from kivy.utils import get_color_from_hex
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
 from kivy.uix.scrollview import ScrollView
-from kivy.uix.popup import Popup
-from kivy.uix.spinner import Spinner
-from kivy.utils import get_color_from_hex
-from kivy.core.window import Window
+from kivy.graphics import Color, RoundedRectangle, Ellipse
 
 APP_NAME = "UMAR AI"
-# Check Google's current model list if this model name returns HTTP 404.
-MODEL = "gemini-3.8-flash"
-CHAT_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "{model}:generateContent?key={AQ.Ab8RN6KJXcjbjY-26-7__j86TN6uZGs8WgWI02XWovexkmoqnQ}"
-)
+# Set this to your deployed backend's WSS URL, e.g. wss://your-service.onrender.com/ws
+BACKEND_WS_URL = "wss://YOUR-BACKEND-DOMAIN/ws"
 
 SYSTEM_INSTRUCTION = """
 You are UMAR AI, a personal AI assistant created by Umar Ishaq.
@@ -42,547 +40,384 @@ Do not invent qualifications, awards, dates, employers, or achievements.
 IDENTITY:
 You are UMAR AI, an artificial intelligence assistant developed by Umar Ishaq.
 Never pretend to be human and never claim that you are Umar Ishaq.
+When asked who created you, say you were created by Umar Ishaq.
+Google may provide underlying AI technology, but Google did not create UMAR AI.
 
 LANGUAGES:
 Understand and respond naturally in English, Urdu, Roman Urdu, Punjabi
 (including Shahmukhi where possible), and Roman Punjabi.
 Follow the language used by the user. If the user mixes languages, respond
-naturally in the same mix. Do not claim perfect Punjabi speech recognition
-when the phone's speech service does not support it.
+naturally in the same mix. Native audio should detect the spoken language.
+Do not claim perfect recognition when the service does not support it.
 
 PERSONALITY:
 Be friendly, respectful, professional, practical, and clear.
 Explain difficult topics simply. Help with AI, Python, programming, education,
 business, research, and everyday tasks.
-Maintain context from the conversation history.
+Maintain context during the active conversation.
 For voice conversations, keep replies concise and easy to speak aloud.
 """
 
-BG = get_color_from_hex("#0B1220")
-PANEL = get_color_from_hex("#121E30")
-PANEL_ALT = get_color_from_hex("#192A40")
-INK = get_color_from_hex("#F1F5F9")
-MUTED = get_color_from_hex("#9AAAC0")
-BLUE = get_color_from_hex("#12B8F5")
+BG = get_color_from_hex("#070D19")
+PANEL = get_color_from_hex("#101D31")
+PANEL2 = get_color_from_hex("#172A45")
+INK = get_color_from_hex("#F2F7FF")
+MUTED = get_color_from_hex("#91A6C2")
+CYAN = get_color_from_hex("#20C8FF")
+BLUE = get_color_from_hex("#1677D2")
 USER_BUBBLE = get_color_from_hex("#075985")
-AI_BUBBLE = get_color_from_hex("#17263A")
-
-try:
-    from android import activity
-    from jnius import autoclass, PythonJavaClass, java_method
-    from android.permissions import request_permissions, Permission
-    ANDROID = True
-except Exception:
-    ANDROID = False
-    PythonJavaClass = object
+AI_BUBBLE = get_color_from_hex("#14243A")
 
 
-if ANDROID:
-    class _TTSListener(PythonJavaClass):
-        __javainterfaces__ = ["android/speech/tts/UtteranceProgressListener"]
-        __javacontext__ = "app"
+class AudioEngine:
+    """Android AudioRecord/AudioTrack bridge for 16 kHz input / 24 kHz output."""
+    def __init__(self):
+        self.record = None
+        self.track = None
+        self.running = False
+        self.thread = None
+        self.ws = None
+        self.android_ready = False
 
-        def __init__(self, app):
-            super().__init__()
-            self.app = app
+    def initialize(self):
+        from jnius import autoclass
+        AudioRecord = autoclass("android.media.AudioRecord")
+        AudioTrack = autoclass("android.media.AudioTrack")
+        AudioFormat = autoclass("android.media.AudioFormat")
+        AudioSource = autoclass("android.media.MediaRecorder$AudioSource")
+        AudioManager = autoclass("android.media.AudioManager")
 
-        @java_method("(Ljava/lang/String;)V")
-        def onStart(self, utterance_id):
+        self.input_rate = 16000
+        self.output_rate = 24000
+        self.input_min = AudioRecord.getMinBufferSize(
+            self.input_rate, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT)
+        self.output_min = AudioTrack.getMinBufferSize(
+            self.output_rate, AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT)
+        self.record = AudioRecord(
+            AudioSource.MIC, self.input_rate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, max(self.input_min, 4096))
+        self.track = AudioTrack(
+            AudioManager.STREAM_MUSIC, self.output_rate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            max(self.output_min, 8192), AudioTrack.MODE_STREAM)
+        self.android_ready = True
+
+    def start_capture(self, ws):
+        if not self.android_ready:
+            self.initialize()
+        from jnius import autoclass
+        from array import array
+        self.ws = ws
+        self.running = True
+        self.record.startRecording()
+        self.track.play()
+
+        def capture():
+            buf = array('b', [0] * 2048)
+            while self.running:
+                try:
+                    count = self.record.read(buf, 0, len(buf))
+                    if count > 0 and self.running and self.ws:
+                        payload = base64.b64encode(buf[:count].tobytes()).decode("ascii")
+                        self.ws.send(json.dumps({"type": "audio", "data": payload}))
+                except Exception:
+                    break
+
+        self.thread = threading.Thread(target=capture, daemon=True)
+        self.thread.start()
+
+    def play(self, pcm_b64):
+        if not self.android_ready or not self.running:
+            return
+        from array import array
+        try:
+            raw = base64.b64decode(pcm_b64)
+            samples = array('b')
+            samples.frombytes(raw)
+            self.track.write(samples, 0, len(samples))
+        except Exception:
             pass
 
-        @java_method("(Ljava/lang/String;)V")
-        def onDone(self, utterance_id):
-            Clock.schedule_once(lambda *_: self.app.after_speech(), 0)
-
-        @java_method("(Ljava/lang/String;I)V")
-        def onError(self, utterance_id, error_code):
-            Clock.schedule_once(lambda *_: self.app.after_speech(), 0)
+    def stop(self):
+        self.running = False
+        try:
+            if self.record:
+                self.record.stop()
+        except Exception:
+            pass
+        try:
+            if self.track:
+                self.track.pause()
+                self.track.flush()
+                self.track.stop()
+        except Exception:
+            pass
 
 
 class UmarAIApp(App):
     def build(self):
         self.title = APP_NAME
         Window.clearcolor = BG
-
         self.history = []
-        self.api_key = ""
         self.busy = False
-        self.tts = None
-        self.tts_listener = None
         self.voice_mode = False
-        self.listening = False
-        self.voice_request_code = 7341
-        self.voice_language = "Auto"
-        self.load_local_data()
-        self.setup_android_voice()
+        self.ws_app = None
+        self.ws_thread = None
+        self.audio = AudioEngine()
+        self.connection_open = False
+        self.settings_file = Path(self.user_data_dir) / "umar_ai_settings.json"
+        self.backend_url = BACKEND_WS_URL
+        self.load_settings()
 
-        root = BoxLayout(
-            orientation="vertical",
-            padding=[dp(12), dp(10), dp(12), dp(10)],
-            spacing=dp(9),
-        )
+        root = BoxLayout(orientation="vertical", padding=[dp(14), dp(12), dp(14), dp(10)], spacing=dp(10))
 
-        header = BoxLayout(size_hint_y=None, height=dp(58), spacing=dp(10))
+        header = BoxLayout(size_hint_y=None, height=dp(62), spacing=dp(10))
         brand = BoxLayout(orientation="vertical", spacing=dp(1))
-        brand.add_widget(Label(
-            text="[b]UMAR AI[/b]", markup=True, color=INK,
-            font_size="23sp", halign="left", valign="middle",
-        ))
-        brand.add_widget(Label(
-            text="YOUR PERSONAL AI ASSISTANT",
-            color=MUTED, font_size="9sp", halign="left",
-        ))
+        brand.add_widget(Label(text="[b]UMAR AI[/b]", markup=True, color=INK,
+                               font_size="24sp", halign="left", valign="middle"))
+        brand.add_widget(Label(text="YOUR PERSONAL AI ASSISTANT", color=MUTED,
+                               font_size="9sp", halign="left"))
         header.add_widget(brand)
-
-        settings_btn = self.make_button("⚙", PANEL_ALT, INK, width=dp(48))
-        settings_btn.bind(on_release=lambda *_: self.show_settings())
-        header.add_widget(settings_btn)
+        settings = self.make_button("⚙", PANEL2, INK, dp(48))
+        settings.bind(on_release=lambda *_: self.show_settings())
+        header.add_widget(settings)
         root.add_widget(header)
 
-        self.status = Label(
-            text="Ready to help", size_hint_y=None, height=dp(23),
-            color=MUTED, font_size="11sp", halign="left",
-        )
+        self.status = Label(text="Ready to help", color=MUTED,
+                            size_hint_y=None, height=dp(25), font_size="12sp")
         root.add_widget(self.status)
 
+        self.orb_area = FloatLayout(size_hint_y=None, height=dp(150))
+        with self.orb_area.canvas.before:
+            Color(0.04, 0.28, 0.48, 0.24)
+            self.orb_glow = Ellipse(size=(dp(112), dp(112)), pos=(0, 0))
+            Color(0.08, 0.72, 0.98, 0.95)
+            self.orb_core = Ellipse(size=(dp(72), dp(72)), pos=(0, 0))
+        self.orb_label = Label(text="UMAR AI", color=INK, bold=True, font_size="12sp",
+                               size_hint=(None, None), size=(dp(100), dp(30)))
+        self.orb_area.add_widget(self.orb_label)
+        self.orb_area.bind(size=self.position_orb, pos=self.position_orb)
+        root.add_widget(self.orb_area)
+
         self.scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
-        self.messages = BoxLayout(
-            orientation="vertical", size_hint_y=None,
-            spacing=dp(9), padding=(0, dp(4)),
-        )
+        self.messages = BoxLayout(orientation="vertical", size_hint_y=None,
+                                  spacing=dp(9), padding=(0, dp(4)))
         self.messages.bind(minimum_height=self.messages.setter("height"))
         self.scroll.add_widget(self.messages)
         root.add_widget(self.scroll)
 
-        composer = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(7))
+        composer = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(8))
         self.input_box = TextInput(
-            hint_text="Message UMAR AI...",
-            multiline=False, size_hint_x=1,
-            background_normal="", background_active="",
-            background_color=PANEL, foreground_color=INK,
-            hint_text_color=MUTED, cursor_color=BLUE,
-            padding=[dp(12), dp(15)],
-        )
-        self.input_box.bind(on_text_validate=self.send_message)
+            hint_text="Message UMAR AI...", multiline=False,
+            background_normal="", background_active="", background_color=PANEL,
+            foreground_color=INK, hint_text_color=MUTED, cursor_color=CYAN,
+            padding=[dp(12), dp(16)])
+        self.input_box.bind(on_text_validate=self.send_text)
         composer.add_widget(self.input_box)
-
-        self.voice_btn = self.make_button("🎙", PANEL_ALT, BLUE, width=dp(55))
-        self.voice_btn.bind(on_release=lambda *_: self.toggle_voice_mode())
+        self.voice_btn = self.make_button("🎙", PANEL2, CYAN, dp(58))
+        self.voice_btn.bind(on_release=lambda *_: self.toggle_voice())
         composer.add_widget(self.voice_btn)
-
-        send_btn = self.make_button("➤", BLUE, BG, width=dp(55))
-        send_btn.bind(on_release=self.send_message)
-        composer.add_widget(send_btn)
+        send = self.make_button("➤", BLUE, INK, dp(58))
+        send.bind(on_release=self.send_text)
+        composer.add_widget(send)
         root.add_widget(composer)
 
-        footer = Label(
-            text="Created by Umar Ishaq  •  Tuxcis",
-            size_hint_y=None, height=dp(20),
-            color=MUTED, font_size="10sp",
-        )
-        root.add_widget(footer)
+        root.add_widget(Label(text="Created by Umar Ishaq  •  Tuxcis",
+                              size_hint_y=None, height=dp(20), color=MUTED, font_size="10sp"))
 
-        if not self.history:
-            self.add_message(
-                "assistant",
-                "Assalam-o-alaikum! I am UMAR AI. You can type or tap the "
-                "microphone for a voice conversation.",
-            )
-        else:
-            for item in self.history:
-                self.add_message(item["role"], item["text"], save=False)
-
-        self.update_voice_button()
+        self.add_message("assistant",
+            "Assalam-o-alaikum! I am UMAR AI, created by Umar Ishaq. "
+            "Type a message or tap the microphone for a live voice conversation.")
         return root
 
-    def make_button(self, text, background, foreground, width):
-        button = Button(
-            text=text, size_hint_x=None, width=width,
-            background_normal="", background_down="",
-            background_color=background, color=foreground,
-            font_size="17sp",
-        )
-        return button
+    def position_orb(self, *_):
+        if not hasattr(self, "orb_core"):
+            return
+        cx = self.orb_area.x + self.orb_area.width / 2
+        cy = self.orb_area.y + self.orb_area.height / 2
+        self.orb_glow.pos = (cx - dp(56), cy - dp(56))
+        self.orb_core.pos = (cx - dp(36), cy - dp(36))
+        self.orb_label.center = (cx, cy)
 
-    def data_file(self):
-        return Path(self.user_data_dir) / "umar_ai_data.json"
+    def make_button(self, text, bg, fg, width):
+        return Button(text=text, size_hint_x=None, width=width,
+                      background_normal="", background_down="",
+                      background_color=bg, color=fg, font_size="18sp")
 
-    def load_local_data(self):
+    def load_settings(self):
         try:
-            path = self.data_file()
-            if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8"))
-                self.history = data.get("history", [])[-100:]
-                self.api_key = data.get("api_key", "")
-                self.voice_language = data.get("voice_language", "Auto")
-        except Exception:
-            self.history = []
-            self.api_key = ""
-
-    def save_local_data(self):
-        try:
-            path = self.data_file()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({
-                "history": self.history[-100:],
-                "api_key": self.api_key,
-                "voice_language": self.voice_language,
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            if self.settings_file.exists():
+                data = json.loads(self.settings_file.read_text(encoding="utf-8"))
+                self.backend_url = data.get("backend_url", BACKEND_WS_URL)
         except Exception:
             pass
 
-    def add_message(self, role, text, save=True):
-        is_user = role == "user"
-        row = BoxLayout(
-            orientation="vertical", size_hint_y=None,
-            padding=[dp(12), dp(9), dp(12), dp(9)],
-            spacing=dp(4),
-        )
-        row.bind(minimum_height=row.setter("height"))
-        who = "YOU" if is_user else "UMAR AI"
-        label = Label(
-            text=f"[b]{who}[/b]\n{text}",
-            markup=True, color=INK, halign="left", valign="top",
-            size_hint_y=None, text_size=(Window.width - dp(65), None),
-        )
-        label.bind(
-            texture_size=lambda instance, size:
-            setattr(instance, "height", size[1] + dp(3))
-        )
-        row.add_widget(label)
-
-        from kivy.graphics import Color, RoundedRectangle
-        bubble_color = USER_BUBBLE if is_user else AI_BUBBLE
-        with row.canvas.before:
-            Color(*bubble_color)
-            rect = RoundedRectangle(
-                pos=row.pos, size=row.size, radius=[dp(13)]
-            )
-        row.bind(
-            pos=lambda instance, value: setattr(rect, "pos", value),
-            size=lambda instance, value: setattr(rect, "size", value),
-        )
-        self.messages.add_widget(row)
-
-        if save:
-            self.history.append({"role": role, "text": text})
-            self.history = self.history[-100:]
-            self.save_local_data()
-
-        Clock.schedule_once(
-            lambda *_: setattr(self.scroll, "scroll_y", 0), 0.12
-        )
-
-    def send_message(self, *_):
-        prompt = self.input_box.text.strip()
-        if not prompt or self.busy:
-            return
-        self.input_box.text = ""
-        self.add_message("user", prompt)
-
-        if not self.api_key:
-            self.add_message(
-                "assistant",
-                "Please add your Gemini API key in Settings before chatting.",
-            )
-            return
-
-        self.busy = True
-        self.status.text = "UMAR AI is thinking..."
-        self.add_message("assistant", "Thinking...")
-        threading.Thread(
-            target=self.call_gemini, args=(prompt,), daemon=True
-        ).start()
-
-    def call_gemini(self, prompt):
-        try:
-            # Exclude the temporary Thinking bubble and send recent context.
-            conversation = [
-                item for item in self.history[-22:]
-                if item["text"] != "Thinking..."
-            ]
-            contents = []
-            for item in conversation:
-                role = "user" if item["role"] == "user" else "model"
-                contents.append({
-                    "role": role,
-                    "parts": [{"text": item["text"]}],
-                })
-
-            payload = {
-                "systemInstruction": {
-                    "parts": [{"text": SYSTEM_INSTRUCTION}]
-                },
-                "contents": contents,
-                "generationConfig": {
-                    "temperature": 0.7,
-                    "maxOutputTokens": 2048,
-                },
-            }
-            url = CHAT_URL.format(model=MODEL, key=self.api_key)
-            response = requests.post(url, json=payload, timeout=90)
-            response.raise_for_status()
-            data = response.json()
-            answer = data["candidates"][0]["content"]["parts"][0]["text"]
-        except requests.HTTPError as exc:
-            detail = ""
-            try:
-                detail = response.text[:700]
-            except Exception:
-                pass
-            answer = f"Gemini API error: {exc}\n{detail}"
-        except Exception as exc:
-            answer = f"Request failed: {exc}"
-
-        Clock.schedule_once(lambda *_: self.finish_reply(answer), 0)
-
-    def finish_reply(self, answer):
-        self.busy = False
-        # Remove the temporary Thinking bubble from the screen and history.
-        if self.messages.children:
-            self.messages.remove_widget(self.messages.children[0])
-        if self.history and self.history[-1] == {
-            "role": "assistant", "text": "Thinking..."
-        }:
-            self.history.pop()
-
-        self.add_message("assistant", answer)
-        self.status.text = "Speaking..." if ANDROID else "Reply ready"
-        self.speak(answer)
+    def save_settings(self, url, popup):
+        self.backend_url = url.strip().replace("https://", "wss://").replace("http://", "ws://")
+        self.settings_file.parent.mkdir(parents=True, exist_ok=True)
+        self.settings_file.write_text(json.dumps({"backend_url": self.backend_url}), encoding="utf-8")
+        popup.dismiss()
+        self.status.text = "Backend address saved"
 
     def show_settings(self):
-        panel = BoxLayout(
-            orientation="vertical", padding=dp(14), spacing=dp(10)
-        )
-        panel.add_widget(Label(
-            text="Gemini API key", color=INK,
-            size_hint_y=None, height=dp(25),
-        ))
-        key_input = TextInput(
-            text=self.api_key, password=True, multiline=False,
-            hint_text="Paste your API key",
-            background_color=PANEL, foreground_color=INK,
-        )
-        panel.add_widget(key_input)
-
-        panel.add_widget(Label(
-            text="Speech language preference",
-            color=INK, size_hint_y=None, height=dp(25),
-        ))
-        language = Spinner(
-            text=self.voice_language,
-            values=("Auto", "English", "Urdu", "Punjabi"),
-            size_hint_y=None, height=dp(42),
-            background_color=PANEL_ALT, color=INK,
-        )
-        panel.add_widget(language)
-
-        panel.add_widget(Label(
-            text="The API key is stored locally on this device. "
-                 "Do not share an APK containing your personal key.",
-            color=MUTED, font_size="10sp",
-        ))
-        actions = BoxLayout(
-            size_hint_y=None, height=dp(44), spacing=dp(8)
-        )
-        popup = Popup(
-            title="UMAR AI Settings", content=panel,
-            size_hint=(0.93, 0.58),
-        )
-        save = self.make_button("Save", BLUE, BG, dp(100))
-        close = self.make_button("Cancel", PANEL_ALT, INK, dp(100))
-        save.bind(on_release=lambda *_: self.save_settings(
-            key_input.text, language.text, popup
-        ))
-        close.bind(on_release=lambda *_: popup.dismiss())
+        panel = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(10))
+        panel.add_widget(Label(text="Live backend WebSocket URL", color=INK,
+                               size_hint_y=None, height=dp(28)))
+        field = TextInput(text=self.backend_url, multiline=False,
+                          background_color=PANEL, foreground_color=INK,
+                          hint_text="wss://your-service.example/ws")
+        panel.add_widget(field)
+        panel.add_widget(Label(text="Your Gemini API key stays on the backend server.",
+                               color=MUTED, font_size="10sp"))
+        actions = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        popup = Popup(title="UMAR AI Settings", content=panel, size_hint=(0.94, 0.42))
+        save = self.make_button("Save", BLUE, INK, dp(100))
+        cancel = self.make_button("Cancel", PANEL2, INK, dp(100))
+        save.bind(on_release=lambda *_: self.save_settings(field.text, popup))
+        cancel.bind(on_release=lambda *_: popup.dismiss())
         actions.add_widget(save)
-        actions.add_widget(close)
+        actions.add_widget(cancel)
         panel.add_widget(actions)
         popup.open()
 
-    def save_settings(self, key, language, popup):
-        self.api_key = key.strip()
-        self.voice_language = language
-        self.save_local_data()
-        popup.dismiss()
+    def add_message(self, role, text):
+        is_user = role == "user"
+        row = BoxLayout(orientation="vertical", size_hint_y=None,
+                        padding=[dp(12), dp(9), dp(12), dp(9)], spacing=dp(4))
+        row.bind(minimum_height=row.setter("height"))
+        label = Label(text=f"[b]{'YOU' if is_user else 'UMAR AI'}[/b]\n{text}",
+                      markup=True, color=INK, halign="left", valign="top",
+                      size_hint_y=None, text_size=(Window.width - dp(70), None))
+        label.bind(texture_size=lambda inst, size: setattr(inst, "height", size[1] + dp(4)))
+        row.add_widget(label)
+        with row.canvas.before:
+            Color(*(USER_BUBBLE if is_user else AI_BUBBLE))
+            rect = RoundedRectangle(pos=row.pos, size=row.size, radius=[dp(14)])
+        row.bind(pos=lambda inst, val: setattr(rect, "pos", val),
+                 size=lambda inst, val: setattr(rect, "size", val))
+        self.messages.add_widget(row)
+        Clock.schedule_once(lambda *_: setattr(self.scroll, "scroll_y", 0), 0.1)
 
-    def setup_android_voice(self):
-        if not ANDROID:
+    def connect_backend(self):
+        if self.connection_open:
             return
-        try:
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            TextToSpeech = autoclass("android.speech.tts.TextToSpeech")
-            self.activity = PythonActivity.mActivity
-            self.tts = TextToSpeech(self.activity, None)
-            self.tts_listener = _TTSListener(self)
-            self.tts.setOnUtteranceProgressListener(self.tts_listener)
-            activity.bind(on_activity_result=self.on_activity_result)
+        if "YOUR-BACKEND-DOMAIN" in self.backend_url:
+            Clock.schedule_once(lambda *_: self.add_message(
+                "assistant", "Please deploy the backend and enter its WSS address in Settings."), 0)
+            self.voice_mode = False
+            self.update_voice_button()
+            return
+
+        def on_open(ws):
+            self.connection_open = True
+            Clock.schedule_once(lambda *_: self.backend_connected(), 0)
+
+        def on_message(ws, raw):
             try:
-                request_permissions([
-                    Permission.RECORD_AUDIO,
-                    Permission.INTERNET,
-                ])
+                event = json.loads(raw)
+                kind = event.get("type")
+                if kind == "audio":
+                    self.audio.play(event.get("data", ""))
+                elif kind == "transcript":
+                    text = event.get("text", "").strip()
+                    if text:
+                        Clock.schedule_once(lambda *_: self.add_message("assistant", text), 0)
+                elif kind == "input_transcript":
+                    text = event.get("text", "").strip()
+                    if text:
+                        Clock.schedule_once(lambda *_: self.add_message("user", text), 0)
+                elif kind == "status":
+                    Clock.schedule_once(lambda *_: setattr(self.status, "text", event.get("text", "Connected")), 0)
+                elif kind == "error":
+                    Clock.schedule_once(lambda *_: self.add_message("assistant", "Live service: " + event.get("message", "Unknown error")), 0)
             except Exception:
                 pass
-        except Exception:
-            self.tts = None
+
+        def on_error(ws, error):
+            Clock.schedule_once(lambda *_: self.backend_failed(str(error)), 0)
+
+        def on_close(ws, code, reason):
+            self.connection_open = False
+            Clock.schedule_once(lambda *_: self.backend_closed(), 0)
+
+        self.ws_app = websocket.WebSocketApp(self.backend_url,
+            on_open=on_open, on_message=on_message, on_error=on_error, on_close=on_close)
+        self.ws_thread = threading.Thread(target=self.ws_app.run_forever, daemon=True)
+        self.ws_thread.start()
+
+    def backend_connected(self):
+        self.status.text = "Connected • Live voice ready"
+        if self.voice_mode:
+            try:
+                self.audio.start_capture(self.ws_app)
+                self.status.text = "Listening • Speak naturally"
+            except Exception as exc:
+                self.add_message("assistant", f"Microphone initialization failed: {exc}")
+
+    def backend_failed(self, error):
+        self.status.text = "Connection failed"
+        self.add_message("assistant", f"Could not connect to Live service: {error}")
+
+    def backend_closed(self):
+        if self.voice_mode:
+            self.status.text = "Live connection closed"
+
+    def toggle_voice(self):
+        if self.voice_mode:
+            self.voice_mode = False
+            self.audio.stop()
+            try:
+                if self.ws_app:
+                    self.ws_app.send(json.dumps({"type": "stop"}))
+                    self.ws_app.close()
+            except Exception:
+                pass
+            self.connection_open = False
+            self.update_voice_button()
+            self.status.text = "Voice conversation stopped"
+            return
+        self.voice_mode = True
+        self.update_voice_button()
+        self.status.text = "Connecting to UMAR AI Live..."
+        self.connect_backend()
 
     def update_voice_button(self):
         if self.voice_mode:
             self.voice_btn.text = "■"
             self.voice_btn.background_color = get_color_from_hex("#B42336")
-            self.voice_btn.color = (1, 1, 1, 1)
-            self.status.text = "Voice conversation ON • Tap ■ to stop"
+            self.voice_btn.color = INK
+            self.orb_label.text = "LISTENING"
         else:
             self.voice_btn.text = "🎙"
-            self.voice_btn.background_color = PANEL_ALT
-            self.voice_btn.color = BLUE
-            if not self.busy:
-                self.status.text = "Ready to help"
+            self.voice_btn.background_color = PANEL2
+            self.voice_btn.color = CYAN
+            self.orb_label.text = "UMAR AI"
 
-    def toggle_voice_mode(self):
-        if not ANDROID:
-            self.add_message(
-                "assistant",
-                "Voice conversation is available in the Android APK.",
-            )
+    def send_text(self, *_):
+        text = self.input_box.text.strip()
+        if not text:
             return
-
-        if self.voice_mode:
-            self.voice_mode = False
-            self.listening = False
-            try:
-                if self.tts:
-                    self.tts.stop()
-            except Exception:
-                pass
-            self.update_voice_button()
-            return
-
-        self.voice_mode = True
-        self.update_voice_button()
-        self.start_voice_input()
-
-    def start_voice_input(self):
-        if not ANDROID or not self.voice_mode or self.busy or self.listening:
+        self.input_box.text = ""
+        self.add_message("user", text)
+        if not self.connection_open:
+            self.add_message("assistant", "For Live AI chat, connect using the microphone first.")
             return
         try:
-            Intent = autoclass("android.content.Intent")
-            RecognizerIntent = autoclass(
-                "android.speech.RecognizerIntent"
-            )
-            intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            intent.putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-            )
-            intent.putExtra(
-                RecognizerIntent.EXTRA_PROMPT,
-                "Speak to UMAR AI. Tap Stop to end voice mode.",
-            )
-
-            # Auto lets the installed speech service use its supported
-            # language detection. Explicit locales can be selected in Settings.
-            locale = {
-                "English": "en-PK",
-                "Urdu": "ur-PK",
-                "Punjabi": "pa-PK",
-            }.get(self.voice_language)
-            if locale:
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, locale)
-
-            try:
-                intent.putExtra(
-                    RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED, True
-                )
-            except Exception:
-                pass
-
-            self.listening = True
-            self.status.text = "Listening..."
-            self.activity.startActivityForResult(
-                intent, self.voice_request_code
-            )
+            self.ws_app.send(json.dumps({"type": "text", "text": text}))
+            self.status.text = "UMAR AI is responding..."
         except Exception as exc:
-            self.listening = False
-            self.add_message(
-                "assistant", f"Could not start speech recognition: {exc}"
-            )
-            self.status.text = "Voice input unavailable"
-
-    def on_activity_result(self, request_code, result_code, intent):
-        if request_code != self.voice_request_code:
-            return
-        self.listening = False
-        if not self.voice_mode or intent is None:
-            if self.voice_mode:
-                Clock.schedule_once(lambda *_: self.start_voice_input(), 0.7)
-            return
-
-        try:
-            Activity = autoclass("android.app.Activity")
-            if result_code != Activity.RESULT_OK:
-                Clock.schedule_once(lambda *_: self.start_voice_input(), 0.7)
-                return
-
-            results = intent.getStringArrayListExtra(
-                autoclass("android.speech.RecognizerIntent").EXTRA_RESULTS
-            )
-            if results and results.size() > 0:
-                recognized = str(results.get(0)).strip()
-                if recognized:
-                    self.input_box.text = recognized
-                    self.send_message()
-            elif self.voice_mode:
-                Clock.schedule_once(lambda *_: self.start_voice_input(), 0.7)
-        except Exception as exc:
-            self.add_message(
-                "assistant", f"Speech result error: {exc}"
-            )
-            if self.voice_mode:
-                Clock.schedule_once(lambda *_: self.start_voice_input(), 1)
-
-    def speak(self, text):
-        if not ANDROID or self.tts is None:
-            self.after_speech()
-            return
-        try:
-            Locale = autoclass("java.util.Locale")
-            selected = self.voice_language
-            if selected == "English":
-                locale = Locale("en", "PK")
-            elif selected == "Punjabi":
-                locale = Locale("pa", "PK")
-            elif selected == "Urdu":
-                locale = Locale("ur", "PK")
-            else:
-                # Urdu/Arabic-script replies use Urdu TTS; other replies English.
-                contains_urdu = any(
-                    "\u0600" <= char <= "\u06ff" for char in text
-                )
-                locale = Locale("ur", "PK") if contains_urdu else Locale("en", "US")
-
-            self.tts.setLanguage(locale)
-            self.tts.speak(
-                text, 0, None, "umar_ai_reply"
-            )
-        except Exception:
-            self.after_speech()
-
-    def after_speech(self):
-        if self.voice_mode:
-            self.status.text = "Voice conversation ON • Listening..."
-            Clock.schedule_once(lambda *_: self.start_voice_input(), 0.6)
-        else:
-            self.status.text = "Ready to help"
+            self.add_message("assistant", f"Message could not be sent: {exc}")
 
     def on_stop(self):
         self.voice_mode = False
-        self.save_local_data()
+        self.audio.stop()
         try:
-            if self.tts:
-                self.tts.stop()
-                self.tts.shutdown()
+            if self.ws_app:
+                self.ws_app.close()
         except Exception:
             pass
 

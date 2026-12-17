@@ -5,7 +5,7 @@ package.domain = com.tuxcis
 source.dir = .
 source.include_exts = py,png,jpg,kv,json
 version = 2.0.0
-requirements = python3,kivy,requests==2.32.5,charset-normalizer==3.4.4,websocket-client,pyjnius
+requirements = hostpython3==3.11.9,python3==3.11.9,kivy,websocket-client,pyjnius
 orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET,RECORD_AUDIO,MODIFY_AUDIO_SETTINGS
